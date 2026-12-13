@@ -1,6 +1,7 @@
 // saki-bookshelf-relay
-// 「私の本棚」の登録受け口。タイトルを受け取り、GitHubリポジトリの
-// data/pending.json に追記するだけの小さなサーバー。
+// 「私の本棚」の登録・削除の受け口。
+// 登録：タイトルを受け取り、GitHubリポジトリの data/pending.json に追記する。
+// 削除：本のIDを受け取り、data/books.json から外して data/deleted.json（ゴミ箱）へ移す。
 // 鍵（GitHubトークン）は環境変数 GITHUB_TOKEN にだけ置く。
 
 const http = require('http');
@@ -9,6 +10,8 @@ const TOKEN = process.env.GITHUB_TOKEN;
 const OWNER = process.env.GH_OWNER || 'akt8988';
 const REPO = process.env.GH_REPO || 'saki-bookshelf';
 const PENDING_PATH = 'data/pending.json';
+const BOOKS_PATH = 'data/books.json';
+const DELETED_PATH = 'data/deleted.json';
 const ALLOWED_ORIGIN = 'https://akt8988.github.io';
 const PORT = process.env.PORT || 3000;
 
@@ -43,38 +46,39 @@ async function gh(path, opts = {}) {
   return res;
 }
 
-async function getPending() {
-  const res = await gh(`/repos/${OWNER}/${REPO}/contents/${PENDING_PATH}`);
-  if (res.status === 404) return { list: [], sha: null };
-  if (!res.ok) throw new Error(`GET pending failed: ${res.status}`);
+async function getJson(path, fallback) {
+  const res = await gh(`/repos/${OWNER}/${REPO}/contents/${path}`);
+  if (res.status === 404) return { value: fallback, sha: null };
+  if (!res.ok) throw new Error(`GET ${path} failed: ${res.status}`);
   const data = await res.json();
   const text = Buffer.from(data.content, 'base64').toString('utf-8');
-  let list;
-  try { list = JSON.parse(text); } catch { list = []; }
-  if (!Array.isArray(list)) list = [];
-  return { list, sha: data.sha };
+  let value;
+  try { value = JSON.parse(text); } catch { value = fallback; }
+  return { value, sha: data.sha };
 }
 
-async function putPending(list, sha) {
+async function putJson(path, value, sha, message) {
   const body = {
-    message: 'Add pending book title',
-    content: Buffer.from(JSON.stringify(list, null, 2) + '\n', 'utf-8').toString('base64'),
+    message,
+    content: Buffer.from(JSON.stringify(value, null, 2) + '\n', 'utf-8').toString('base64'),
   };
   if (sha) body.sha = sha;
-  const res = await gh(`/repos/${OWNER}/${REPO}/contents/${PENDING_PATH}`, {
+  const res = await gh(`/repos/${OWNER}/${REPO}/contents/${path}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  if (!res.ok) throw new Error(`PUT pending failed: ${res.status}`);
+  if (!res.ok) throw new Error(`PUT ${path} failed: ${res.status}`);
 }
 
+// ---- register ----
 async function appendTitle(title) {
   for (let attempt = 0; attempt < 2; attempt++) {
-    const { list, sha } = await getPending();
+    const { value, sha } = await getJson(PENDING_PATH, []);
+    const list = Array.isArray(value) ? value : [];
     list.push({ title, at: new Date().toISOString() });
     try {
-      await putPending(list, sha);
+      await putJson(PENDING_PATH, list, sha, 'Add pending book title');
       return;
     } catch (e) {
       if (attempt === 1) throw e; // retry once with a fresh sha
@@ -82,19 +86,55 @@ async function appendTitle(title) {
   }
 }
 
+// ---- delete (soft: move to trash file) ----
+async function deleteBook(id) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { value: data, sha } = await getJson(BOOKS_PATH, null);
+    if (!data || !Array.isArray(data.books)) throw new Error('books.json unreadable');
+    const idx = data.books.findIndex(b => b && b.id === id);
+    if (idx === -1) return 'notfound';
+    const [book] = data.books.splice(idx, 1);
+    if (attempt === 0) {
+      // trash first, so the record survives even if the removal write fails
+      const trash = await getJson(DELETED_PATH, []);
+      const trashList = Array.isArray(trash.value) ? trash.value : [];
+      trashList.push({ ...book, deletedAt: new Date().toISOString() });
+      await putJson(DELETED_PATH, trashList, trash.sha, 'Move book to trash');
+    }
+    try {
+      await putJson(BOOKS_PATH, data, sha, 'Remove book from shelf');
+      return 'ok';
+    } catch (e) {
+      if (attempt === 1) throw e; // retry once with a fresh sha (trash write is skipped on retry)
+    }
+  }
+}
+
 // ---- HTTP server ----
-function corsHeaders(req) {
-  const origin = req.headers.origin;
+function corsHeaders() {
   return {
-    'Access-Control-Allow-Origin': origin === ALLOWED_ORIGIN ? ALLOWED_ORIGIN : ALLOWED_ORIGIN,
+    'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
     'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type',
     'Vary': 'Origin',
   };
 }
 
-const server = http.createServer((req, res) => {
-  const headers = { 'Content-Type': 'application/json; charset=utf-8', ...corsHeaders(req) };
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', chunk => {
+      body += chunk;
+      if (body.length > 4096) { reject(new Error('too big')); req.destroy(); }
+    });
+    req.on('end', () => resolve(body));
+    req.on('error', reject);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const headers = { 'Content-Type': 'application/json; charset=utf-8', ...corsHeaders() };
+  const send = (code, obj) => { res.writeHead(code, headers); res.end(JSON.stringify(obj)); };
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204, headers);
@@ -105,51 +145,50 @@ const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
 
   if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/health')) {
-    res.writeHead(200, headers);
-    res.end(JSON.stringify({ ok: true }));
+    send(200, { ok: true });
     return;
   }
 
-  if (req.method === 'POST' && url.pathname === '/api/bookshelf/submit') {
+  if (req.method === 'POST' && (url.pathname === '/api/bookshelf/submit' || url.pathname === '/api/bookshelf/delete')) {
     const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').toString().split(',')[0].trim();
-    if (rateLimited(ip)) {
-      res.writeHead(429, headers);
-      res.end(JSON.stringify({ ok: false, error: 'too many requests' }));
-      return;
-    }
-    let body = '';
-    let tooBig = false;
-    req.on('data', chunk => {
-      body += chunk;
-      if (body.length > 4096) { tooBig = true; req.destroy(); }
-    });
-    req.on('end', async () => {
-      if (tooBig) return;
-      let title = '';
-      try {
-        const parsed = JSON.parse(body);
-        title = String(parsed.title || '').trim();
-      } catch { /* handled below */ }
+    if (rateLimited(ip)) { send(429, { ok: false, error: 'too many requests' }); return; }
+    let parsed = {};
+    try { parsed = JSON.parse(await readBody(req)); } catch { /* handled below */ }
+
+    if (url.pathname === '/api/bookshelf/submit') {
+      const title = String(parsed.title || '').trim();
       if (!title || title.length > 200 || /[\u0000-\u001F\u007F]/.test(title)) {
-        res.writeHead(400, headers);
-        res.end(JSON.stringify({ ok: false, error: 'invalid title' }));
+        send(400, { ok: false, error: 'invalid title' });
         return;
       }
       try {
         await appendTitle(title);
-        res.writeHead(200, headers);
-        res.end(JSON.stringify({ ok: true }));
+        send(200, { ok: true });
       } catch (e) {
         console.error('append failed:', e.message);
-        res.writeHead(502, headers);
-        res.end(JSON.stringify({ ok: false, error: 'storage failed' }));
+        send(502, { ok: false, error: 'storage failed' });
       }
-    });
+      return;
+    }
+
+    // delete
+    const id = String(parsed.id || '').trim();
+    if (!/^\d{13}$/.test(id)) {
+      send(400, { ok: false, error: 'invalid id' });
+      return;
+    }
+    try {
+      const result = await deleteBook(id);
+      if (result === 'notfound') { send(404, { ok: false, error: 'not found' }); return; }
+      send(200, { ok: true });
+    } catch (e) {
+      console.error('delete failed:', e.message);
+      send(502, { ok: false, error: 'storage failed' });
+    }
     return;
   }
 
-  res.writeHead(404, headers);
-  res.end(JSON.stringify({ ok: false, error: 'not found' }));
+  send(404, { ok: false, error: 'not found' });
 });
 
 server.listen(PORT, () => {
