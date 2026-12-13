@@ -1,0 +1,1 @@
+{"description":"Registration relay for the 私の本棚 site. Accepts a book title and appends it to data/pending.json in the saki-bookshelf repo.","engines":{"node":">=18"},"main":"server.js","name":"saki-bookshelf-relay","private":true,"scripts":{"start":"node server.js"},"version":"1.0.0"}
